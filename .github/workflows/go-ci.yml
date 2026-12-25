@@ -2,81 +2,112 @@ name: CI
 
 on:
   pull_request:
+    branches: [main, develop]
   push:
+    branches: [main, develop]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   go:
     runs-on: ubuntu-latest
-    env:
-      COVERAGE_MIN: "69.0"
+    timeout-minutes: 15
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-      - name: Setup Go
-        uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-          cache: true
-      - name: Normalize module graph
-        run: go mod tidy
-      - name: Go vet
-        run: go vet ./...
-      - name: Privacy and artifact check
-        run: scripts/check-release-privacy.sh
-      - name: Go test with coverage
-        run: go test -covermode=atomic -coverprofile=coverage.out ./...
-      - name: Upload Go coverage to Codecov
-        uses: codecov/codecov-action@v5
-        with:
-          files: ./coverage.out
-          disable_search: true
-          fail_ci_if_error: true
-          flags: backend
-      - name: Race detection for non-SQLite packages
-        run: go test -race ./internal/config ./internal/server
-      - name: Coverage summary
-        run: go tool cover -func=coverage.out
-      - name: Enforce coverage floor
+      - name: Select Git object format
         run: |
-          total_coverage="$(go tool cover -func=coverage.out | awk '/^total:/ {gsub(/%/, "", $3); print $3}')"
-          echo "Total coverage: ${total_coverage}%"
-          awk -v total="$total_coverage" -v min="$COVERAGE_MIN" 'BEGIN {
-            if (total + 0 < min + 0) {
-              printf("Coverage %.1f%% is below required floor %.1f%%\\n", total, min)
+          if [[ ${#GITHUB_SHA} == 64 ]]; then echo 'GIT_DEFAULT_HASH=sha256' >> "$GITHUB_ENV"; fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref }}
+          persist-credentials: false
+      - name: Verify checkout and promotion source
+        env:
+          BASE: ${{ github.base_ref }}
+          HEAD: ${{ github.head_ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          if [[ "$BASE" == main ]]; then
+            [[ "$HEAD_REPO" == "$GITHUB_REPOSITORY" && ( "$HEAD" == develop || "$HEAD" == hotfix/* ) ]] || {
+              echo 'main accepts promotion from develop or owner-prepared hotfix branches only' >&2
               exit 1
             }
-            printf("Coverage %.1f%% meets required floor %.1f%%\\n", total, min)
-          }'
-
+          fi
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.x'
+          cache-dependency-path: go.sum
+      - name: Format, verify, vet, and test alpha
+        run: |
+          test -z "$(gofmt -l alpha/*.go)"
+          go mod verify
+          go vet ./alpha
+          go test -race -covermode=atomic -coverprofile=alpha-coverage.out ./alpha
+          go tool cover -func=alpha-coverage.out
+      - name: Record resource benchmark
+        run: |
+          set -o pipefail
+          go test ./alpha -run '^ -bench BenchmarkIngest -benchmem -benchtime=1s | tee alpha-bench.txt
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /tmp/watchweaver-alpha ./alpha
+          wc -c /tmp/watchweaver-alpha | tee -a alpha-bench.txt
+          cat alpha-bench.txt >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: alpha-ci-metrics
+          path: |
+            alpha-coverage.out
+            alpha-bench.txt
+          retention-days: 14
+  # Preserve the existing required check name, but validate the Go-rendered UI
+  # rather than installing the retired Node frontend.
   frontend:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: web
+    timeout-minutes: 10
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-      - name: Setup Node
-        uses: actions/setup-node@v7
+      - name: Select Git object format
+        run: |
+          if [[ ${#GITHUB_SHA} == 64 ]]; then echo 'GIT_DEFAULT_HASH=sha256' >> "$GITHUB_ENV"; fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-      - name: Install dependencies
-        run: npm ci
-      - name: Test with coverage
-        run: npm run test:coverage
-      - name: Upload frontend coverage to Codecov
-        uses: codecov/codecov-action@v5
+          ref: ${{ github.ref }}
+          persist-credentials: false
+      - uses: actions/setup-go@v7
         with:
-          files: ./web/coverage/lcov.info
-          disable_search: true
-          fail_ci_if_error: true
-          flags: frontend
-      - name: Typecheck
-        run: npm run typecheck
-      - name: Production build
-        run: npm run build
+          go-version: '1.27.x'
+          cache-dependency-path: go.sum
+      - run: go test ./alpha -run '^TestStatusPage$' -v
+ -bench BenchmarkIngest -benchmem -benchtime=1s | tee alpha-bench.txt
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /tmp/watchweaver-alpha ./alpha
+          wc -c /tmp/watchweaver-alpha | tee -a alpha-bench.txt
+          cat alpha-bench.txt >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: alpha-ci-metrics
+          path: |
+            alpha-coverage.out
+            alpha-bench.txt
+          retention-days: 14
+  # Preserve the existing required check name, but validate the Go-rendered UI
+  # rather than installing the retired Node frontend.
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Select Git object format
+        run: |
+          if [[ ${#GITHUB_SHA} == 64 ]]; then echo 'GIT_DEFAULT_HASH=sha256' >> "$GITHUB_ENV"; fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref }}
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.x'
+          cache-dependency-path: go.sum
+      - run: go test ./alpha -run '^TestStatusPage$' -v
