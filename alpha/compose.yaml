@@ -1,0 +1,25 @@
+name: watchweaver-alpha
+services:
+  ingestion:
+    build:
+      context: ..
+      dockerfile: alpha/Dockerfile
+    image: watchweaver-alpha:0.2.0-alpha.1-local
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      WATCHWEAVER_ALPHA_CONFIG: /run/config.json
+    ports:
+      - "${WW_ALPHA_BIND:-127.0.0.1}:${WW_ALPHA_PORT:-18081}:8080"
+    volumes:
+      - alpha-data:/data
+      - type: bind
+        source: ./config.local.json
+        target: /run/config.json
+        read_only: true
+        bind:
+          create_host_path: false
+volumes:
+  alpha-data:
