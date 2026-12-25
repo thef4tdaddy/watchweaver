@@ -1,6 +1,6 @@
 # WatchWeaver 0.2.0-alpha.1 — isolated ingestion core
 
-This is a standalone candidate, not an upgrade to the legacy app. It intentionally leaves the existing root Dockerfile, Compose, database, frontend and release pipeline unchanged. This binary imports only the standard library and the existing pinned SQLite driver (modernc.org/sqlite). No Node runtime, React, Trakt, ratings, external metadata, exports or background workers besides configured SSE connections.
+This is a standalone candidate, not an upgrade to the legacy app. It intentionally leaves the existing root Dockerfile, Compose, database, frontend unchanged; the draft branch prepares an isolated alpha-specific CI/release pipeline (see [CI policy](CI.md)). This binary imports only the standard library and the existing pinned SQLite driver (modernc.org/sqlite). No Node runtime, React, Trakt, ratings, external metadata, exports or background workers besides configured SSE connections.
 
 ## Local build and tests (repository root)
 
