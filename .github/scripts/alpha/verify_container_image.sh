@@ -9,18 +9,41 @@ base=http://127.0.0.1:18081
 push=ci-push-test-token-01234567890123456789
 admin=ci-admin-test-token-0123456789012345678
 cleanup() {
+  local status=$?
+  if [[ "$status" != 0 ]]; then
+    echo "Smoke test failed for $platform" >&2
+    docker logs "$name" 2>&1 || true
+  fi
   docker rm -f "$name" >/dev/null 2>&1 || true
   docker volume rm "$volume" >/dev/null 2>&1 || true
+  exit "$status"
 }
 trap cleanup EXIT
-test "$(docker image inspect "$image" --format '{{.Id}}')" = "$config"
-test "$(docker image inspect "$image" --format '{{.Os}}/{{.Architecture}}')" = "$platform"
+echo "Verifying loaded runtime image: $platform"
+# Skopeo/Docker may normalize config JSON when importing into the Docker daemon.
+# Verify exact uncompressed layer IDs and all OCI runtime configuration fields
+# against the verified source config if the daemon's config digest differs.
+docker image inspect "$image" | python3 -c '
+import json, sys
+from pathlib import Path
+platform, digest = sys.argv[1:]
+actual = json.load(sys.stdin)[0]
+assert actual["Os"] + "/" + actual["Architecture"] == platform, actual["Architecture"]
+expected = json.loads((Path("/tmp/watchweaver-alpha-oci-" + platform.split("/")[-1]) / "blobs" / "sha256" / digest.split(":")[-1]).read_text())
+assert actual["RootFS"]["Layers"] == expected["rootfs"]["diff_ids"], "OCI rootfs layer mismatch"
+for field, value in expected["config"].items():
+    assert actual["Config"].get(field) == value, f"OCI runtime field mismatch: {field}"
+print("Verified OCI rootfs and runtime config", digest, "loaded image", actual["Id"])
+' "$platform" "$config"
 docker run --rm --platform "$platform" --entrypoint sh "$image" -ec '
   test "$(id -u)" = 10001
   test -x /usr/local/bin/watchweaver-alpha
   test ! -e /src && test ! -e /data/watchweaver.db && test ! -e /data/watchweaver-alpha.db
-  for bin in go node npm gcc git python3; do ! command -v "$bin"; done
+  for bin in go node npm gcc git python3; do
+    if command -v "$bin" >/dev/null; then echo "Unexpected tool: $bin" >&2; exit 1; fi
+  done
 '
+echo "Verifying non-root startup, ingestion and restart: $platform"
 docker volume create "$volume" >/dev/null
 start() {
   docker run -d --name "$name" --platform "$platform" --read-only --cap-drop ALL \
