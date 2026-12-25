@@ -11,7 +11,7 @@ ARG REVISION=unknown
 LABEL org.opencontainers.image.version="0.2.0-alpha.1" \
       org.opencontainers.image.revision="$REVISION" \
       org.opencontainers.image.source="https://github.com/thef4tdaddy/watchweaver"
-RUN apk add --no-cache ca-certificates tzdata && addgroup -S -g 10001 ww && adduser -S -D -H -u 10001 -G ww ww && mkdir /data && chown ww:ww /data
+RUN apk upgrade --no-cache && apk add --no-cache ca-certificates tzdata && addgroup -S -g 10001 ww && adduser -S -D -H -u 10001 -G ww ww && mkdir /data && chown ww:ww /data
 COPY --from=build /out/watchweaver-alpha /usr/local/bin/watchweaver-alpha
 USER 10001:10001
 ENV WATCHWEAVER_ALPHA_LISTEN=:8080 WATCHWEAVER_ALPHA_DATABASE=/data/watchweaver-alpha.db
