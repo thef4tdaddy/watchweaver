@@ -1,4 +1,4 @@
-FROM --platform=$BUILDPLATFORM golang:1.22-alpine AS build
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
@@ -7,7 +7,10 @@ ARG TARGETOS TARGETARCH
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/watchweaver-alpha ./alpha
 
 FROM alpine:3.22
-LABEL org.opencontainers.image.version="0.2.0-alpha.1"
+ARG REVISION=unknown
+LABEL org.opencontainers.image.version="0.2.0-alpha.1" \
+      org.opencontainers.image.revision="$REVISION" \
+      org.opencontainers.image.source="https://github.com/thef4tdaddy/watchweaver"
 RUN apk add --no-cache ca-certificates tzdata && addgroup -S -g 10001 ww && adduser -S -D -H -u 10001 -G ww ww && mkdir /data && chown ww:ww /data
 COPY --from=build /out/watchweaver-alpha /usr/local/bin/watchweaver-alpha
 USER 10001:10001
