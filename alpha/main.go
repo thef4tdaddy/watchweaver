@@ -1,0 +1,461 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"html/template"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+const version = "0.2.0-alpha.1"
+const maxPayload = 64 << 10
+const applicationID = 0x57574131
+
+type Config struct {
+	AdminToken string         `json:"admin_token"`
+	PushToken  string         `json:"push_token"`
+	Remotes    []RemoteConfig `json:"remotes"`
+}
+type RemoteConfig struct {
+	Name      string   `json:"name"`
+	URL       string   `json:"url"`
+	APIKey    string   `json:"api_key"`
+	ServerID  string   `json:"server_id"`
+	UserIDs   []string `json:"user_ids"`
+	AllowHTTP bool     `json:"allow_http"`
+}
+type RemoteStatus struct {
+	Name      string    `json:"name"`
+	State     string    `json:"state"`
+	LastEvent time.Time `json:"last_event,omitempty"`
+	Received  int64     `json:"received"`
+	Rejected  int64     `json:"rejected"`
+}
+type App struct {
+	db        *sql.DB
+	config    Config
+	mu        sync.Mutex
+	remotes   map[string]RemoteStatus
+	lastProbe time.Time
+}
+
+func openDB(path string) (*sql.DB, error) {
+	// A new alpha-specific file is required. Never migrate or initialize a legacy DB.
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	fresh := err == nil
+	if fresh {
+		if err = f.Close(); err != nil {
+			return nil, err
+		}
+	} else if !errors.Is(err, os.ErrExist) {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	fail := func(err error) (*sql.DB, error) { db.Close(); return nil, err }
+	var id int
+	if err = db.QueryRow("PRAGMA application_id").Scan(&id); err != nil {
+		return fail(err)
+	}
+	if !fresh && id != applicationID {
+		return fail(errors.New("refusing non-alpha database; use a new path"))
+	}
+	if fresh {
+		tx, err := db.Begin()
+		if err != nil {
+			return fail(err)
+		}
+		_, err = tx.Exec(`CREATE TABLE events (
+   id INTEGER PRIMARY KEY, source TEXT NOT NULL, server_id TEXT NOT NULL,
+   event_id TEXT NOT NULL, fingerprint TEXT NOT NULL, user_id TEXT NOT NULL,
+   media_type TEXT NOT NULL, item_id TEXT NOT NULL, title TEXT NOT NULL,
+   occurred_at TEXT NOT NULL, received_at TEXT NOT NULL, transport TEXT NOT NULL,
+   payload TEXT NOT NULL, UNIQUE(source,server_id,event_id)
+  ); PRAGMA application_id=1465336113; PRAGMA user_version=1;`)
+		if err != nil {
+			tx.Rollback()
+			return fail(err)
+		}
+		if err = tx.Commit(); err != nil {
+			return fail(err)
+		}
+	}
+	var schema int
+	if err = db.QueryRow("PRAGMA user_version").Scan(&schema); err != nil || schema != 1 {
+		return fail(errors.New("unsupported alpha database schema"))
+	}
+	if _, err = db.Exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=1000;"); err != nil {
+		return fail(err)
+	}
+	return db, nil
+}
+
+func (a *App) accept(ctx context.Context, e Event, transport string) (Result, error) {
+	if err := validate(e); err != nil {
+		return Result{}, err
+	}
+	fp, err := eventFingerprint(e)
+	if err != nil {
+		return Result{}, err
+	}
+	data, err := json.Marshal(e)
+	if err != nil {
+		return Result{}, err
+	}
+	at, _ := time.Parse(time.RFC3339Nano, e.OccurredAt)
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Result{}, err
+	}
+	defer tx.Rollback()
+	var id int64
+	var existing string
+	err = tx.QueryRowContext(ctx, "SELECT id,fingerprint FROM events WHERE source='jellyfin' AND server_id=? AND event_id=?", trim(e.Server.ID), trim(e.EventID)).Scan(&id, &existing)
+	if err == nil {
+		if existing != fp {
+			return Result{}, ErrEventConflict
+		}
+		return Result{WatchEventID: id, Duplicate: true, ProtocolVersion: 1}, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return Result{}, err
+	}
+	res, err := tx.ExecContext(ctx, `INSERT INTO events(source,server_id,event_id,fingerprint,user_id,media_type,item_id,title,occurred_at,received_at,transport,payload)
+ VALUES('jellyfin',?,?,?,?,?,?,?,?,?,?,?)`, trim(e.Server.ID), trim(e.EventID), fp, trim(e.User.ID), e.Item.Type, trim(e.Item.ID), e.Item.Title, at.UTC().Format(time.RFC3339Nano), time.Now().UTC().Format(time.RFC3339Nano), transport, string(data))
+	if err != nil {
+		return Result{}, err
+	}
+	id, err = res.LastInsertId()
+	if err != nil {
+		return Result{}, err
+	}
+	if err = tx.Commit(); err != nil {
+		return Result{}, err
+	}
+	return Result{WatchEventID: id, ProtocolVersion: 1}, nil
+}
+func tokenEqual(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	x, y := sha256.Sum256([]byte(a)), sha256.Sum256([]byte(b))
+	return subtle.ConstantTimeCompare(x[:], y[:]) == 1
+}
+func bearer(r *http.Request) string {
+	p := strings.Fields(r.Header.Get("Authorization"))
+	if len(p) == 2 && strings.EqualFold(p[0], "Bearer") {
+		return p[1]
+	}
+	return ""
+}
+func jsonOut(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+func code(w http.ResponseWriter, status int, s string) {
+	jsonOut(w, status, map[string]string{"code": s})
+}
+func (a *App) ingest(w http.ResponseWriter, r *http.Request) {
+	// Plugin's browser-based connection test uses CORS; no cookie credentials.
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Idempotency-Key, X-Jellyfin-Server-Version, X-WatchWeaver-Plugin-Version")
+	w.Header().Set("Access-Control-Allow-Methods", "HEAD, POST, OPTIONS")
+	if r.Method == "OPTIONS" {
+		w.WriteHeader(204)
+		return
+	}
+	if r.Method != "HEAD" && r.Method != "POST" {
+		w.Header().Set("Allow", "HEAD, POST, OPTIONS")
+		code(w, 405, "method_not_allowed")
+		return
+	}
+	if !tokenEqual(a.config.PushToken, bearer(r)) {
+		code(w, 401, "invalid_token")
+		return
+	}
+	if r.Method == "HEAD" {
+		a.mu.Lock()
+		a.lastProbe = time.Now().UTC()
+		a.mu.Unlock()
+		w.Header().Set("X-WatchWeaver-Protocol-Version", "1")
+		w.WriteHeader(204)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxPayload)
+	dec := json.NewDecoder(r.Body)
+	var e Event
+	if err := dec.Decode(&e); err != nil {
+		var big *http.MaxBytesError
+		if errors.As(err, &big) {
+			code(w, 413, "payload_too_large")
+		} else {
+			code(w, 400, "invalid_json")
+		}
+		return
+	}
+	if err := dec.Decode(new(any)); err != io.EOF {
+		var big *http.MaxBytesError
+		if errors.As(err, &big) {
+			code(w, 413, "payload_too_large")
+		} else {
+			code(w, 400, "invalid_json")
+		}
+		return
+	}
+	if key := r.Header.Get("Idempotency-Key"); key != "" && key != e.EventID {
+		code(w, 400, "idempotency_key_mismatch")
+		return
+	}
+	result, err := a.accept(r.Context(), e, "push")
+	switch {
+	case errors.Is(err, ErrInvalidEvent):
+		code(w, 400, "invalid_event")
+	case errors.Is(err, ErrEventConflict):
+		code(w, 409, "event_conflict")
+	case err != nil:
+		code(w, 503, "storage_unavailable")
+	default:
+		status := 202
+		if result.Duplicate {
+			status = 200
+		}
+		jsonOut(w, status, result)
+	}
+}
+func (a *App) admin(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		u, p, ok := r.BasicAuth()
+		if !((ok && u == "admin" && tokenEqual(a.config.AdminToken, p)) || tokenEqual(a.config.AdminToken, bearer(r))) {
+			w.Header().Set("WWW-Authenticate", `Basic realm="WatchWeaver Alpha"`)
+			code(w, 401, "authentication_required")
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		if r.Method != "GET" {
+			code(w, 405, "method_not_allowed")
+			return
+		}
+		next(w, r)
+	}
+}
+
+type Entry struct {
+	ID        int64  `json:"id"`
+	Server    string `json:"server_id"`
+	Title     string `json:"title"`
+	Type      string `json:"type"`
+	Occurred  string `json:"occurred_at"`
+	Transport string `json:"transport"`
+	EventID   string `json:"event_id"`
+	UserID    string `json:"user_id"`
+}
+
+func (a *App) entries(ctx context.Context) ([]Entry, error) {
+	rows, err := a.db.QueryContext(ctx, `SELECT id,server_id,title,media_type,occurred_at,transport,event_id,user_id FROM events ORDER BY id DESC LIMIT 100`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Entry{}
+	for rows.Next() {
+		var e Entry
+		if err = rows.Scan(&e.ID, &e.Server, &e.Title, &e.Type, &e.Occurred, &e.Transport, &e.EventID, &e.UserID); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+func (a *App) status(ctx context.Context) (map[string]any, error) {
+	var count int64
+	if err := a.db.QueryRowContext(ctx, "SELECT count(*) FROM events").Scan(&count); err != nil {
+		return nil, err
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	rs := make([]RemoteStatus, 0, len(a.config.Remotes))
+	for _, r := range a.config.Remotes {
+		rs = append(rs, a.remotes[r.Name])
+	}
+	return map[string]any{"version": version, "events": count, "push_enabled": a.config.PushToken != "", "last_probe": a.lastProbe, "remotes": rs}, nil
+}
+
+var page = template.Must(template.New("status").Parse(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>WatchWeaver Alpha</title><style>body{font:16px system-ui;background:#171722;color:#eee;margin:2rem}table{border-collapse:collapse;width:100%}td,th{padding:.5rem;text-align:left;border-bottom:1px solid #555}a{color:#c4b5fd}small{color:#bbb}main{max-width:1100px;margin:auto}section{overflow:auto}</style><main><h1>WatchWeaver <small>0.2.0-alpha.1</small></h1><p>{{.Status.events}} recorded events · Push enabled: {{.Status.push_enabled}}</p>{{range .Status.remotes}}<p>{{.Name}}: {{.State}} · {{.Received}} received · {{.Rejected}} rejected</p>{{end}}<p><a href="/">Refresh</a> · <a href="/api/status">Status JSON</a></p><section><h2>Latest 100 events</h2><table><tr><th>Title</th><th>Type</th><th>Server ID</th><th>Occurred UTC</th><th>Transport</th></tr>{{range .Entries}}<tr><td><a href="/api/events/{{.ID}}">{{.Title}}</a></td><td>{{.Type}}</td><td>{{.Server}}</td><td>{{.Occurred}}</td><td>{{.Transport}}</td></tr>{{else}}<tr><td colspan="5">No events received.</td></tr>{{end}}</table></section></main></html>`))
+
+func (a *App) handler() http.Handler {
+	m := http.NewServeMux()
+	m.HandleFunc("/api/v1/ingest/jellyfin/events", a.ingest)
+	m.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(200) })
+	m.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
+		if a.db.PingContext(r.Context()) != nil {
+			w.WriteHeader(503)
+			return
+		}
+		w.WriteHeader(200)
+	})
+	m.HandleFunc("/api/status", a.admin(func(w http.ResponseWriter, r *http.Request) {
+		v, err := a.status(r.Context())
+		if err != nil {
+			code(w, 503, "storage_unavailable")
+			return
+		}
+		jsonOut(w, 200, v)
+	}))
+	m.HandleFunc("/api/events", a.admin(func(w http.ResponseWriter, r *http.Request) {
+		v, err := a.entries(r.Context())
+		if err != nil {
+			code(w, 503, "storage_unavailable")
+			return
+		}
+		jsonOut(w, 200, v)
+	}))
+	m.HandleFunc("/api/events/", a.admin(func(w http.ResponseWriter, r *http.Request) {
+		id, err := strconv.ParseInt(strings.TrimPrefix(r.URL.Path, "/api/events/"), 10, 64)
+		if err != nil || id < 1 {
+			http.NotFound(w, r)
+			return
+		}
+		var payload string
+		if err = a.db.QueryRowContext(r.Context(), "SELECT payload FROM events WHERE id=?", id).Scan(&payload); errors.Is(err, sql.ErrNoRows) {
+			http.NotFound(w, r)
+			return
+		} else if err != nil {
+			code(w, 503, "storage_unavailable")
+			return
+		}
+		jsonOut(w, 200, json.RawMessage(payload))
+	}))
+	m.HandleFunc("/", a.admin(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		s, err := a.status(r.Context())
+		if err != nil {
+			code(w, 503, "storage_unavailable")
+			return
+		}
+		e, err := a.entries(r.Context())
+		if err != nil {
+			code(w, 503, "storage_unavailable")
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_ = page.Execute(w, map[string]any{"Status": s, "Entries": e})
+	}))
+	return m
+}
+func loadConfig() (Config, error) {
+	var c Config
+	path := os.Getenv("WATCHWEAVER_ALPHA_CONFIG")
+	if path != "" {
+		f, err := os.Open(path)
+		if err != nil {
+			return c, err
+		}
+		defer f.Close()
+		d := json.NewDecoder(io.LimitReader(f, 1<<20))
+		d.DisallowUnknownFields()
+		if err = d.Decode(&c); err != nil {
+			return c, err
+		}
+		if d.Decode(new(any)) != io.EOF {
+			return c, errors.New("trailing config data")
+		}
+	}
+	if x := os.Getenv("WATCHWEAVER_ALPHA_ADMIN_TOKEN"); x != "" {
+		c.AdminToken = x
+	}
+	if x := os.Getenv("WATCHWEAVER_ALPHA_PUSH_TOKEN"); x != "" {
+		c.PushToken = x
+	}
+	if len(c.AdminToken) < 32 || (c.PushToken != "" && (len(c.PushToken) < 32 || tokenEqual(c.AdminToken, c.PushToken))) {
+		return c, errors.New("use separate tokens of at least 32 characters")
+	}
+	if c.PushToken == "" && len(c.Remotes) == 0 {
+		return c, errors.New("configure at least one source")
+	}
+	if len(c.Remotes) > 32 {
+		return c, errors.New("too many remote sources")
+	}
+	seen := map[string]bool{}
+	for _, r := range c.Remotes {
+		if r.Name == "" || seen[r.Name] || r.APIKey == "" || r.ServerID == "" {
+			return c, errors.New("invalid remote source config")
+		}
+		seen[r.Name] = true
+		if _, err := remoteURL(r); err != nil {
+			return c, err
+		}
+	}
+	return c, nil
+}
+func env(k, d string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return d
+}
+func main() {
+	c, err := loadConfig()
+	if err != nil {
+		log.Fatal("invalid alpha configuration (check documentation)")
+	}
+	db, err := openDB(env("WATCHWEAVER_ALPHA_DATABASE", "watchweaver-alpha.db"))
+	if err != nil {
+		log.Fatal("cannot open alpha database (use new dedicated file)")
+	}
+	defer db.Close()
+	a := &App{db: db, config: c, remotes: map[string]RemoteStatus{}}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	var wg sync.WaitGroup
+	for _, r := range c.Remotes {
+		a.remotes[r.Name] = RemoteStatus{Name: r.Name, State: "connecting"}
+	}
+	for _, r := range c.Remotes {
+		wg.Add(1)
+		go func(r RemoteConfig) { defer wg.Done(); a.runRemote(ctx, r) }(r)
+	}
+	srv := &http.Server{Addr: env("WATCHWEAVER_ALPHA_LISTEN", "127.0.0.1:8080"), Handler: a.handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10}
+	done := make(chan error, 1)
+	go func() { done <- srv.ListenAndServe() }()
+	log.Printf("WatchWeaver %s ingestion core starting", version)
+	select {
+	case <-ctx.Done():
+	case err = <-done:
+		if !errors.Is(err, http.ErrServerClosed) {
+			log.Print("HTTP listener stopped unexpectedly")
+		}
+	}
+	stop()
+	shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(shutdown)
+	_ = srv.Close()
+	wg.Wait()
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
+		fmt.Fprintln(os.Stderr, "listener failed")
+		os.Exit(1)
+	}
+}

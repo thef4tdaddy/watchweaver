@@ -2,44 +2,37 @@ name: Container
 
 on:
   pull_request:
-  push:
     branches: [main, develop]
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
+  push:
+    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: container-validation-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v7
-      - uses: docker/setup-buildx-action@v4
-      - name: Build production image
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          platforms: linux/amd64
-          push: false
-          load: true
-          tags: watchweaver:test
-      - name: Verify startup, readiness, persistence, and backup
+      - name: Record build policy
+        if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'build-container')
         run: |
-          docker run --rm --entrypoint sh watchweaver:test -c 'test ! -e /.env && test ! -e /src && test ! -e /data/watchweaver.db'
-          docker volume create watchweaver-ci
-          docker run -d --name watchweaver-ci -p 18080:8080 -v watchweaver-ci:/data watchweaver:test
-          for attempt in $(seq 1 30); do
-            wget -qO- http://127.0.0.1:18080/readyz && break
-            sleep 1
-          done
-          wget -qO- http://127.0.0.1:18080/readyz
-          docker exec watchweaver-ci watchweaver backup /data/backups/ci.db
-          docker stop watchweaver-ci
-          docker rm watchweaver-ci
-          docker run --rm -v watchweaver-ci:/data alpine:3.22 sh -c 'mv /data/watchweaver.db /data/pre-restore.db && mv /data/.watchweaver.key /data/pre-restore.key && cp /data/backups/ci.db /data/watchweaver.db && cp /data/backups/ci.db.key /data/.watchweaver.key && chmod 600 /data/.watchweaver.key && rm -f /data/watchweaver.db-wal /data/watchweaver.db-shm && chown -R 10001:10001 /data'
-          docker run -d --name watchweaver-ci-restored -p 18080:8080 -v watchweaver-ci:/data watchweaver:test
-          for attempt in $(seq 1 30); do
-            wget -qO- http://127.0.0.1:18080/readyz && break
-            sleep 1
-          done
-          wget -qO- http://127.0.0.1:18080/api/settings
-          docker exec watchweaver-ci-restored test -s /data/pre-restore.db
+          echo 'Docker validation not requested; no image built. Add build-container to validate both architectures.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Select Git object format
+        if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'build-container')
+        run: |
+          if [[ ${#GITHUB_SHA} == 64 ]]; then echo 'GIT_DEFAULT_HASH=sha256' >> "$GITHUB_ENV"; fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'build-container')
+        with:
+          ref: ${{ github.ref }}
+          persist-credentials: false
+      - name: Validate alpha image without publishing
+        if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'build-container')
+        uses: ./.github/actions/validate-alpha-container

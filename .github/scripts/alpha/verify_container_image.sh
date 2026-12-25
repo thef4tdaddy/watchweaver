@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+set -euo pipefail
+image="$1"
+platform="$2"
+config="$3"
+name="ww-alpha-ci-${platform##*/}"
+volume="$name-data"
+base=http://127.0.0.1:18081
+push=ci-push-test-token-01234567890123456789
+admin=ci-admin-test-token-0123456789012345678
+cleanup() {
+  local status=$?
+  if [[ "$status" != 0 ]]; then
+    echo "Smoke test failed for $platform" >&2
+    docker logs "$name" 2>&1 || true
+  fi
+  docker rm -f "$name" >/dev/null 2>&1 || true
+  docker volume rm "$volume" >/dev/null 2>&1 || true
+  exit "$status"
+}
+trap cleanup EXIT
+echo "Verifying loaded runtime image: $platform"
+# Skopeo/Docker may normalize config JSON when importing into the Docker daemon.
+# Verify exact uncompressed layer IDs and all OCI runtime configuration fields
+# against the verified source config if the daemon's config digest differs.
+docker image inspect "$image" | python3 -c '
+import json, sys
+from pathlib import Path
+platform, digest = sys.argv[1:]
+actual = json.load(sys.stdin)[0]
+assert actual["Os"] + "/" + actual["Architecture"] == platform, actual["Architecture"]
+expected = json.loads((Path("/tmp/watchweaver-alpha-oci-" + platform.split("/")[-1]) / "blobs" / "sha256" / digest.split(":")[-1]).read_text())
+assert actual["RootFS"]["Layers"] == expected["rootfs"]["diff_ids"], "OCI rootfs layer mismatch"
+for field, value in expected["config"].items():
+    assert actual["Config"].get(field) == value, f"OCI runtime field mismatch: {field}"
+print("Verified OCI rootfs and runtime config", digest, "loaded image", actual["Id"])
+' "$platform" "$config"
+docker run --rm --platform "$platform" --entrypoint sh "$image" -ec '
+  test "$(id -u)" = 10001
+  test -x /usr/local/bin/watchweaver-alpha
+  test ! -e /src && test ! -e /data/watchweaver.db && test ! -e /data/watchweaver-alpha.db
+  for bin in go node npm gcc git python3; do
+    if command -v "$bin" >/dev/null; then echo "Unexpected tool: $bin" >&2; exit 1; fi
+  done
+'
+echo "Verifying non-root startup, ingestion and restart: $platform"
+docker volume create "$volume" >/dev/null
+start() {
+  docker run -d --name "$name" --platform "$platform" --read-only --cap-drop ALL \
+    --security-opt no-new-privileges -p 127.0.0.1:18081:8080 \
+    -e WATCHWEAVER_ALPHA_ADMIN_TOKEN="$admin" -e WATCHWEAVER_ALPHA_PUSH_TOKEN="$push" \
+    -v "$volume:/data" "$image" >/dev/null
+  for attempt in $(seq 1 60); do
+    if curl -fsS "$base/readyz" >/dev/null; then return; fi
+    sleep 1
+  done
+  docker logs "$name"
+  return 1
+}
+event='{"schema_version":1,"event_id":"ci-event","event_type":"played","occurred_at":"2026-09-03T16:00:00Z","server":{"id":"ci-server","version":"10.11.0"},"plugin":{"version":"0.1.0","target_abi":"10.11.0.0"},"user":{"id":"ci-user"},"item":{"id":"ci-item","type":"movie","title":"Synthetic CI movie"},"playback":{"played":true}}'
+post() {
+  curl -sS -o /dev/null -w '%{http_code}' -X POST \
+    -H "Authorization: Bearer $1" -H 'Content-Type: application/json' \
+    -H 'Idempotency-Key: ci-event' -d "$event" "$base/api/v1/ingest/jellyfin/events"
+}
+start
+curl -fsS "$base/healthz" >/dev/null
+test "$(curl -sS -I -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $push" "$base/api/v1/ingest/jellyfin/events")" = 204
+test "$(post wrong)" = 401
+test "$(post "$push")" = 202
+test "$(post "$push")" = 200
+test "$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $push" "$base/api/status")" = 401
+docker stop "$name" >/dev/null
+docker rm "$name" >/dev/null
+start
+test "$(post "$push")" = 200
+curl -fsS -H "Authorization: Bearer $admin" "$base/api/status" | python3 -c 'import json,sys; s=json.load(sys.stdin); assert s["events"]==1; assert s["version"]==open("alpha/VERSION").read().strip()'
+curl -fsS -H "Authorization: Bearer $admin" "$base/api/events/1" | python3 -c 'import json,sys; assert json.load(sys.stdin)["event_id"]=="ci-event"'
+curl -fsS -u "admin:$admin" "$base/" | grep -F 'Synthetic CI movie' >/dev/null
+size="$(docker image inspect "$image" --format '{{.Size}}')"
+stats="$(docker stats --no-stream --format '{{.MemUsage}} / {{.CPUPerc}}' "$name")"
+echo "$platform: image bytes=$size; runtime memory / CPU: $stats"
+if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+  echo "- $platform: image bytes=$size; runtime memory / CPU: $stats; restart and dedup verified" >> "$GITHUB_STEP_SUMMARY"
+fi
