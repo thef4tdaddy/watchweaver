@@ -53,36 +53,7 @@ jobs:
       - name: Record resource benchmark
         run: |
           set -o pipefail
-          go test ./alpha -run '^ -bench BenchmarkIngest -benchmem -benchtime=1s | tee alpha-bench.txt
-          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /tmp/watchweaver-alpha ./alpha
-          wc -c /tmp/watchweaver-alpha | tee -a alpha-bench.txt
-          cat alpha-bench.txt >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: alpha-ci-metrics
-          path: |
-            alpha-coverage.out
-            alpha-bench.txt
-          retention-days: 14
-  # Preserve the existing required check name, but validate the Go-rendered UI
-  # rather than installing the retired Node frontend.
-  frontend:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Select Git object format
-        run: |
-          if [[ ${#GITHUB_SHA} == 64 ]]; then echo 'GIT_DEFAULT_HASH=sha256' >> "$GITHUB_ENV"; fi
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.ref }}
-          persist-credentials: false
-      - uses: actions/setup-go@v7
-        with:
-          go-version: '1.27.x'
-          cache-dependency-path: go.sum
-      - run: go test ./alpha -run '^TestStatusPage$' -v
- -bench BenchmarkIngest -benchmem -benchtime=1s | tee alpha-bench.txt
+          go test ./alpha -run '^$' -bench BenchmarkIngest -benchmem -benchtime=1s | tee alpha-bench.txt
           CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /tmp/watchweaver-alpha ./alpha
           wc -c /tmp/watchweaver-alpha | tee -a alpha-bench.txt
           cat alpha-bench.txt >> "$GITHUB_STEP_SUMMARY"
