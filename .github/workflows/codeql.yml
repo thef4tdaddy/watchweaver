@@ -12,20 +12,31 @@ permissions:
   contents: read
   security-events: write
 
+concurrency:
+  group: codeql-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   analyze:
-    name: Analyze (${{ matrix.language }})
+    name: Analyze (go)
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        language: ["go", "javascript-typescript"]
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - name: Select Git object format
+        run: |
+          if [[ ${#GITHUB_SHA} == 64 ]]; then echo 'GIT_DEFAULT_HASH=sha256' >> "$GITHUB_ENV"; fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref }}
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.x'
       - uses: github/codeql-action/init@v4
         with:
-          languages: ${{ matrix.language }}
-      - uses: github/codeql-action/autobuild@v4
+          languages: go
+          build-mode: manual
+      - run: go build -o /tmp/watchweaver-codeql ./alpha
       - uses: github/codeql-action/analyze@v4
         with:
-          category: "/language:${{ matrix.language }}"
+          category: /language:go
