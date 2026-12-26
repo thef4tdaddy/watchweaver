@@ -16,7 +16,7 @@ import (
 
 func remoteURL(r RemoteConfig) (string, error) {
 	u, err := url.Parse(r.URL)
-	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" || (u.Scheme != "https" && !(r.AllowHTTP && u.Scheme == "http")) {
+	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" || (u.Scheme != "https" && !(r.AllowHTTP && u.Scheme == "http")) {
 		return "", errors.New("invalid remote URL")
 	}
 	return strings.TrimRight(u.String(), "/") + "/api/watchweaver/events", nil

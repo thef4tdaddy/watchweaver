@@ -12,18 +12,21 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	_ "modernc.org/sqlite"
 )
 
-const version = "0.2.0-alpha.1"
+const version = "0.2.0-alpha.2"
 const maxPayload = 64 << 10
 const applicationID = 0x57574131
 
@@ -48,14 +51,31 @@ type RemoteStatus struct {
 	Rejected  int64     `json:"rejected"`
 }
 type App struct {
-	db        *sql.DB
-	config    Config
-	mu        sync.Mutex
-	remotes   map[string]RemoteStatus
-	lastProbe time.Time
+	db               *sql.DB
+	config           Config
+	mu               sync.Mutex
+	remotes          map[string]RemoteStatus
+	lastProbe        time.Time
+	inFlight         atomic.Int32
+	settingsMu       sync.Mutex
+	settingsRevision uint64
+	settingsCSRF     string
+	workers          map[string]remoteWorker
+	workerContext    context.Context
+	remoteRunner     func(context.Context, RemoteConfig)
 }
 
 func openDB(path string) (*sql.DB, error) {
+	// Resolve a literal filesystem path, not a caller-supplied SQLite URI.
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	if info, err := os.Lstat(path); err == nil && (!info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0) {
+		return nil, errors.New("alpha database must be a private regular file (0600)")
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
 	// A new alpha-specific file is required. Never migrate or initialize a legacy DB.
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	fresh := err == nil
@@ -66,7 +86,8 @@ func openDB(path string) (*sql.DB, error) {
 	} else if !errors.Is(err, os.ErrExist) {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", path)
+	dsn := (&url.URL{Scheme: "file", Path: path, RawQuery: "_pragma=busy_timeout%285000%29&_pragma=synchronous%28FULL%29"}).String()
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
@@ -100,10 +121,27 @@ func openDB(path string) (*sql.DB, error) {
 		}
 	}
 	var schema int
-	if err = db.QueryRow("PRAGMA user_version").Scan(&schema); err != nil || schema != 1 {
+	if err = db.QueryRow("PRAGMA user_version").Scan(&schema); err != nil || (schema != 1 && schema != 2) {
 		return fail(errors.New("unsupported alpha database schema"))
 	}
-	if _, err = db.Exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=1000;"); err != nil {
+	if schema == 1 {
+		tx, err := db.Begin()
+		if err != nil {
+			return fail(err)
+		}
+		if _, err = tx.Exec("CREATE TABLE remote_settings (id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL); PRAGMA user_version=2"); err != nil {
+			tx.Rollback()
+			return fail(err)
+		}
+		if err = tx.Commit(); err != nil {
+			return fail(err)
+		}
+	}
+	var mode string
+	if err = db.QueryRow("PRAGMA journal_mode=WAL").Scan(&mode); err != nil || mode != "wal" {
+		return fail(errors.New("alpha database requires WAL"))
+	}
+	if _, err = db.Exec("PRAGMA wal_autocheckpoint=1000"); err != nil {
 		return fail(err)
 	}
 	return db, nil
@@ -201,6 +239,13 @@ func (a *App) ingest(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(204)
 		return
 	}
+	if a.inFlight.Add(1) > 32 {
+		a.inFlight.Add(-1)
+		w.Header().Set("Retry-After", "1")
+		code(w, 429, "ingest_busy")
+		return
+	}
+	defer a.inFlight.Add(-1)
 	r.Body = http.MaxBytesReader(w, r.Body, maxPayload)
 	dec := json.NewDecoder(r.Body)
 	var e Event
@@ -242,16 +287,20 @@ func (a *App) ingest(w http.ResponseWriter, r *http.Request) {
 		jsonOut(w, status, result)
 	}
 }
-func (a *App) admin(next http.HandlerFunc) http.HandlerFunc {
+func (a *App) admin(next http.HandlerFunc, allowPost ...bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
 		u, p, ok := r.BasicAuth()
 		if !((ok && u == "admin" && tokenEqual(a.config.AdminToken, p)) || tokenEqual(a.config.AdminToken, bearer(r))) {
 			w.Header().Set("WWW-Authenticate", `Basic realm="WatchWeaver Alpha"`)
 			code(w, 401, "authentication_required")
 			return
 		}
-		w.Header().Set("Cache-Control", "no-store")
-		if r.Method != "GET" {
+		if r.Method != "GET" && !(r.Method == "POST" && len(allowPost) > 0 && allowPost[0]) {
 			code(w, 405, "method_not_allowed")
 			return
 		}
@@ -300,7 +349,7 @@ func (a *App) status(ctx context.Context) (map[string]any, error) {
 	return map[string]any{"version": version, "events": count, "push_enabled": a.config.PushToken != "", "last_probe": a.lastProbe, "remotes": rs}, nil
 }
 
-var page = template.Must(template.New("status").Parse(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>WatchWeaver Alpha</title><style>body{font:16px system-ui;background:#171722;color:#eee;margin:2rem}table{border-collapse:collapse;width:100%}td,th{padding:.5rem;text-align:left;border-bottom:1px solid #555}a{color:#c4b5fd}small{color:#bbb}main{max-width:1100px;margin:auto}section{overflow:auto}</style><main><h1>WatchWeaver <small>0.2.0-alpha.1</small></h1><p>{{.Status.events}} recorded events · Push enabled: {{.Status.push_enabled}}</p>{{range .Status.remotes}}<p>{{.Name}}: {{.State}} · {{.Received}} received · {{.Rejected}} rejected</p>{{end}}<p><a href="/">Refresh</a> · <a href="/api/status">Status JSON</a></p><section><h2>Latest 100 events</h2><table><tr><th>Title</th><th>Type</th><th>Server ID</th><th>Occurred UTC</th><th>Transport</th></tr>{{range .Entries}}<tr><td><a href="/api/events/{{.ID}}">{{.Title}}</a></td><td>{{.Type}}</td><td>{{.Server}}</td><td>{{.Occurred}}</td><td>{{.Transport}}</td></tr>{{else}}<tr><td colspan="5">No events received.</td></tr>{{end}}</table></section></main></html>`))
+var page = template.Must(template.New("status").Parse(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>WatchWeaver Alpha</title><style>body{font:16px system-ui;background:#171722;color:#eee;margin:2rem}table{border-collapse:collapse;width:100%}td,th{padding:.5rem;text-align:left;border-bottom:1px solid #555}a{color:#c4b5fd}small{color:#bbb}main{max-width:1100px;margin:auto}section{overflow:auto}</style><main><h1>WatchWeaver <small>{{.Status.version}}</small></h1><p>{{.Status.events}} recorded events · Push enabled: {{.Status.push_enabled}}</p>{{range .Status.remotes}}<p>{{.Name}}: {{.State}} · {{.Received}} received · {{.Rejected}} rejected</p>{{end}}<p><a href="/servers">Servers</a> · <a href="/">Refresh</a> · <a href="/api/status">Status JSON</a></p><section><h2>Latest 100 events</h2><table><tr><th>Title</th><th>Type</th><th>Server ID</th><th>Occurred UTC</th><th>Transport</th></tr>{{range .Entries}}<tr><td><a href="/api/events/{{.ID}}">{{.Title}}</a></td><td>{{.Type}}</td><td>{{.Server}}</td><td>{{.Occurred}}</td><td>{{.Transport}}</td></tr>{{else}}<tr><td colspan="5">No events received.</td></tr>{{end}}</table></section></main></html>`))
 
 func (a *App) handler() http.Handler {
 	m := http.NewServeMux()
@@ -313,6 +362,7 @@ func (a *App) handler() http.Handler {
 		}
 		w.WriteHeader(200)
 	})
+	m.HandleFunc("/servers", a.admin(a.serversPage, true))
 	m.HandleFunc("/api/status", a.admin(func(w http.ResponseWriter, r *http.Request) {
 		v, err := a.status(r.Context())
 		if err != nil {
@@ -374,7 +424,11 @@ func loadConfig() (Config, error) {
 			return c, err
 		}
 		defer f.Close()
-		d := json.NewDecoder(io.LimitReader(f, 1<<20))
+		info, err := f.Stat()
+		if err != nil || !info.Mode().IsRegular() || info.Size() > 1<<20 {
+			return c, errors.New("invalid config file")
+		}
+		d := json.NewDecoder(io.LimitReader(f, (1<<20)+1))
 		d.DisallowUnknownFields()
 		if err = d.Decode(&c); err != nil {
 			return c, err
@@ -392,21 +446,8 @@ func loadConfig() (Config, error) {
 	if len(c.AdminToken) < 32 || (c.PushToken != "" && (len(c.PushToken) < 32 || tokenEqual(c.AdminToken, c.PushToken))) {
 		return c, errors.New("use separate tokens of at least 32 characters")
 	}
-	if c.PushToken == "" && len(c.Remotes) == 0 {
-		return c, errors.New("configure at least one source")
-	}
-	if len(c.Remotes) > 32 {
-		return c, errors.New("too many remote sources")
-	}
-	seen := map[string]bool{}
-	for _, r := range c.Remotes {
-		if r.Name == "" || seen[r.Name] || r.APIKey == "" || r.ServerID == "" {
-			return c, errors.New("invalid remote source config")
-		}
-		seen[r.Name] = true
-		if _, err := remoteURL(r); err != nil {
-			return c, err
-		}
+	if err := validateRemotes(c.Remotes); err != nil {
+		return c, err
 	}
 	return c, nil
 }
@@ -429,13 +470,8 @@ func main() {
 	a := &App{db: db, config: c, remotes: map[string]RemoteStatus{}}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	var wg sync.WaitGroup
-	for _, r := range c.Remotes {
-		a.remotes[r.Name] = RemoteStatus{Name: r.Name, State: "connecting"}
-	}
-	for _, r := range c.Remotes {
-		wg.Add(1)
-		go func(r RemoteConfig) { defer wg.Done(); a.runRemote(ctx, r) }(r)
+	if err := a.startSettings(ctx, c.Remotes); err != nil {
+		log.Fatal("cannot load alpha remote settings")
 	}
 	srv := &http.Server{Addr: env("WATCHWEAVER_ALPHA_LISTEN", "127.0.0.1:8080"), Handler: a.handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10}
 	done := make(chan error, 1)
@@ -453,7 +489,7 @@ func main() {
 	defer cancel()
 	_ = srv.Shutdown(shutdown)
 	_ = srv.Close()
-	wg.Wait()
+	a.stopSettings()
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		fmt.Fprintln(os.Stderr, "listener failed")
 		os.Exit(1)

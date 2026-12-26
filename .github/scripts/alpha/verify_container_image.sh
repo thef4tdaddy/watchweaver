@@ -70,6 +70,16 @@ test "$(post wrong)" = 401
 test "$(post "$push")" = 202
 test "$(post "$push")" = 200
 test "$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $push" "$base/api/status")" = 401
+# Verify that server configuration is protected, redacted and persisted in the
+# same isolated volume. The test remote points only at a closed container-local port.
+test "$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $push" "$base/servers")" = 401
+settings="$(curl -fsS -u "admin:$admin" "$base/servers")"
+csrf="$(printf '%s' "$settings" | sed -n 's/.*name="csrf" value="\([^"]*\)".*/\1/p' | head -1)"
+test -n "$csrf"
+test "$(curl -sS -o /dev/null -w '%{http_code}' -u "admin:$admin" \
+  --data-urlencode "csrf=$csrf" --data revision=1 --data action=save \
+  --data name=ci-remote --data-urlencode url=http://127.0.0.1:1 \
+  --data api_key=ci-remote-secret --data server_id=ci-server --data allow_http=1 "$base/servers")" = 303
 docker stop "$name" >/dev/null
 docker rm "$name" >/dev/null
 start
@@ -77,9 +87,18 @@ test "$(post "$push")" = 200
 curl -fsS -H "Authorization: Bearer $admin" "$base/api/status" | python3 -c 'import json,sys; s=json.load(sys.stdin); assert s["events"]==1; assert s["version"]==open("alpha/VERSION").read().strip()'
 curl -fsS -H "Authorization: Bearer $admin" "$base/api/events/1" | python3 -c 'import json,sys; assert json.load(sys.stdin)["event_id"]=="ci-event"'
 curl -fsS -u "admin:$admin" "$base/" | grep -F 'Synthetic CI movie' >/dev/null
+settings="$(curl -fsS -u "admin:$admin" "$base/servers")"
+grep -F 'ci-remote' <<< "$settings" >/dev/null
+if grep -F 'ci-remote-secret' <<< "$settings"; then echo "Remote key leaked" >&2; exit 1; fi
+csrf="$(printf '%s' "$settings" | sed -n 's/.*name="csrf" value="\([^"]*\)".*/\1/p' | head -1)"
+test -n "$csrf"
+test "$(curl -sS -o /dev/null -w '%{http_code}' -u "admin:$admin" \
+  --data-urlencode "csrf=$csrf" --data revision=1 --data action=delete --data original=ci-remote "$base/servers")" = 303
+curl -fsS -H "Authorization: Bearer $admin" "$base/api/status" | python3 -c 'import json,sys; s=json.load(sys.stdin); assert s["events"]==1 and s["remotes"]==[]'
+
 size="$(docker image inspect "$image" --format '{{.Size}}')"
 stats="$(docker stats --no-stream --format '{{.MemUsage}} / {{.CPUPerc}}' "$name")"
 echo "$platform: image bytes=$size; runtime memory / CPU: $stats"
 if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
-  echo "- $platform: image bytes=$size; runtime memory / CPU: $stats; restart and dedup verified" >> "$GITHUB_STEP_SUMMARY"
+  echo "- $platform: image bytes=$size; runtime memory / CPU: $stats; restart, settings persistence and dedup verified" >> "$GITHUB_STEP_SUMMARY"
 fi
