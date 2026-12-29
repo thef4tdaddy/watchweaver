@@ -1,0 +1,14 @@
+name: Dependency Review
+on:
+  pull_request:
+    branches: [main, develop]
+permissions:
+  contents: read
+jobs:
+  review:
+    if: vars.WATCHWEAVER_DEPENDENCY_REVIEW_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/dependency-review-action@v4
+        with:
+          fail-on-severity: moderate
