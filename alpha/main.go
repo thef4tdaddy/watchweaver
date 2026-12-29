@@ -26,7 +26,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const version = "0.2.0-alpha.4"
+const version = "0.2.0-alpha.6"
 const maxPayload = 64 << 10
 const applicationID = 0x57574131
 
@@ -66,6 +66,7 @@ type App struct {
 	workers          map[string]remoteWorker
 	workerContext    context.Context
 	remoteRunner     func(context.Context, RemoteConfig)
+	maintenance      *Maintenance
 }
 
 func openDB(path string) (*sql.DB, error) {
@@ -343,7 +344,11 @@ type Entry struct {
 }
 
 func (a *App) entries(ctx context.Context) ([]Entry, error) {
-	rows, err := a.db.QueryContext(ctx, `SELECT e.id,e.server_id,e.title,e.media_type,e.occurred_at,e.transport,e.event_id,e.user_id,coalesce(p.id,0),coalesce(p.name,'') FROM events e LEFT JOIN account_links l ON l.source=e.source AND l.server_id=e.server_id AND l.user_id=e.user_id LEFT JOIN people p ON p.id=l.person_id ORDER BY e.id DESC LIMIT 100`)
+	return a.recentEntries(ctx, 100)
+}
+
+func (a *App) recentEntries(ctx context.Context, limit int) ([]Entry, error) {
+	rows, err := a.db.QueryContext(ctx, `SELECT e.id,e.server_id,e.title,e.media_type,e.occurred_at,e.transport,e.event_id,e.user_id,coalesce(p.id,0),coalesce(p.name,'') FROM events e LEFT JOIN account_links l ON l.source=e.source AND l.server_id=e.server_id AND l.user_id=e.user_id LEFT JOIN people p ON p.id=l.person_id ORDER BY e.id DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -372,14 +377,16 @@ func (a *App) status(ctx context.Context) (map[string]any, error) {
 	return map[string]any{"version": version, "events": count, "push_enabled": a.config.PushToken != "", "last_probe": a.lastProbe, "remotes": rs, "push": a.pushHealth}, nil
 }
 
-var page = template.Must(template.New("status").Parse(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>WatchWeaver Alpha</title><style>body{font:16px system-ui;background:#171722;color:#eee;margin:2rem}table{border-collapse:collapse;width:100%}td,th{padding:.5rem;text-align:left;border-bottom:1px solid #555}a{color:#c4b5fd}small{color:#bbb}main{max-width:1100px;margin:auto}section{overflow:auto}</style><main><h1>WatchWeaver <small>{{.Status.version}}</small></h1><p>{{.Status.events}} recorded events · Push enabled: {{.Status.push_enabled}}</p>{{range .Status.remotes}}<p>{{.Name}}: {{.State}} · {{.Received}} received · {{.Rejected}} rejected</p>{{end}}<p><a href="/servers">Servers</a> · <a href="/diagnostics">Diagnostics</a> · <a href="/users">Users</a> · <a href="/">Refresh</a> · <a href="/api/status">Status JSON</a></p><section><h2>Latest 100 events</h2><table><tr><th>Title</th><th>Type</th><th>Server ID</th><th>Occurred UTC</th><th>Transport</th><th>User</th></tr>{{range .Entries}}<tr><td><a href="/api/events/{{.ID}}">{{.Title}}</a></td><td>{{.Type}}</td><td>{{.Server}}</td><td>{{.Occurred}}</td><td>{{.Transport}}</td><td>{{if .PersonName}}{{.PersonName}}{{else}}{{.UserID}} (unmapped){{end}}</td></tr>{{else}}<tr><td colspan="6">No events received.</td></tr>{{end}}</table></section></main></html>`))
+var page = template.Must(template.New("status").Parse(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>WatchWeaver Alpha</title><style>body{font:16px system-ui;background:#171722;color:#eee;margin:2rem}table{border-collapse:collapse;width:100%}td,th{padding:.5rem;text-align:left;border-bottom:1px solid #555}a{color:#c4b5fd}small{color:#bbb}main{max-width:1100px;margin:auto}section{overflow:auto}</style><main><h1>WatchWeaver <small>{{.Status.version}}</small></h1><p>{{.Status.events}} recorded events · Push enabled: {{.Status.push_enabled}}</p>{{range .Status.remotes}}<p>{{.Name}}: {{.State}} · {{.Received}} received · {{.Rejected}} rejected</p>{{end}}<p><a href="/servers">Servers</a> · <a href="/diagnostics">Diagnostics</a> · <a href="/users">Users</a> · <a href="/history">History</a> · <a href="/maintenance">Maintenance</a> · <a href="/">Refresh</a> · <a href="/api/status">Status JSON</a></p><section><h2>Latest 10 events</h2><table><tr><th>Title</th><th>Type</th><th>Server ID</th><th>Occurred UTC</th><th>Transport</th><th>User</th></tr>{{range .Entries}}<tr><td><a href="/api/events/{{.ID}}">{{.Title}}</a></td><td>{{.Type}}</td><td>{{.Server}}</td><td>{{.Occurred}}</td><td>{{.Transport}}</td><td>{{if .PersonName}}{{.PersonName}}{{else}}{{.UserID}} (unmapped){{end}}</td></tr>{{else}}<tr><td colspan="6">No events received.</td></tr>{{end}}</table></section></main></html>`))
 
 func (a *App) handler() http.Handler {
 	m := http.NewServeMux()
 	m.HandleFunc("/api/v1/ingest/jellyfin/events", a.ingest)
 	m.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(200) })
 	m.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
-		if a.db.PingContext(r.Context()) != nil {
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		if a.db.PingContext(ctx) != nil {
 			w.WriteHeader(503)
 			return
 		}
@@ -390,6 +397,11 @@ func (a *App) handler() http.Handler {
 	m.HandleFunc("/api/diagnostics", a.admin(a.diagnosticsJSON))
 	m.HandleFunc("/users", a.admin(a.usersPage, true))
 	m.HandleFunc("/api/users", a.admin(a.usersJSON))
+	m.HandleFunc("/history", a.admin(a.historyPage))
+	m.HandleFunc("/history/", a.admin(a.historyDetail))
+	m.HandleFunc("/api/history", a.admin(a.historyJSON))
+	m.HandleFunc("/maintenance", a.admin(a.maintenancePage, true))
+	m.HandleFunc("/api/maintenance", a.admin(a.maintenanceJSON))
 	m.HandleFunc("/api/status", a.admin(func(w http.ResponseWriter, r *http.Request) {
 		v, err := a.status(r.Context())
 		if err != nil {
@@ -432,7 +444,7 @@ func (a *App) handler() http.Handler {
 			code(w, 503, "storage_unavailable")
 			return
 		}
-		e, err := a.entries(r.Context())
+		e, err := a.recentEntries(r.Context(), 10)
 		if err != nil {
 			code(w, 503, "storage_unavailable")
 			return
@@ -489,7 +501,8 @@ func main() {
 	if err != nil {
 		log.Fatal("invalid alpha configuration (check documentation)")
 	}
-	db, err := openDB(env("WATCHWEAVER_ALPHA_DATABASE", "watchweaver-alpha.db"))
+	dbPath := env("WATCHWEAVER_ALPHA_DATABASE", "watchweaver-alpha.db")
+	db, err := openDB(dbPath)
 	if err != nil {
 		log.Fatal("cannot open alpha database (use new dedicated file)")
 	}
@@ -497,6 +510,10 @@ func main() {
 	a := &App{db: db, config: c, remotes: map[string]RemoteStatus{}}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	a.maintenance, err = newMaintenance(ctx, dbPath)
+	if err != nil {
+		log.Fatal("cannot initialize alpha maintenance")
+	}
 	if err := a.startSettings(ctx, c.Remotes); err != nil {
 		log.Fatal("cannot load alpha remote settings")
 	}
@@ -517,6 +534,7 @@ func main() {
 	_ = srv.Shutdown(shutdown)
 	_ = srv.Close()
 	a.stopSettings()
+	a.maintenance.stop()
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		fmt.Fprintln(os.Stderr, "listener failed")
 		os.Exit(1)

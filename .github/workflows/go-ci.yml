@@ -81,4 +81,4 @@ jobs:
         with:
           go-version: '1.27.x'
           cache-dependency-path: go.sum
-      - run: go test ./alpha -run '^Test(StatusPage|ServerSettingsPage|DiagnosticsPage|UsersPage)$' -v
+      - run: go test ./alpha -run '^Test(StatusPage|ServerSettingsPage|DiagnosticsPage|UsersPage|HistoryPage|MaintenancePage)$' -v

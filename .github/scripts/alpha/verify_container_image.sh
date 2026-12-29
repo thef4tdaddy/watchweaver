@@ -88,6 +88,18 @@ test "$(curl -sS -o /dev/null -w '%{http_code}' -u "admin:$admin" \
 test "$(curl -sS -o /dev/null -w '%{http_code}' -u "admin:$admin" \
   --data-urlencode "csrf=$csrf" --data revision=2 --data action=link --data person_id=1 \
   --data source=jellyfin --data server_id=ci-server --data user_id=ci-user "$base/users")" = 303
+# Verify history and an online SQLite snapshot before restarting the container.
+curl -fsS -H "Authorization: Bearer $admin" "$base/api/history?person=1&media=movie" | python3 -c 'import json,sys; h=json.load(sys.stdin); assert len(h["events"])==1 and h["events"][0]["person_name"]=="CI-person"'
+test "$(curl -sS -o /dev/null -w '%{http_code}' -u "admin:$admin" \
+  --data-urlencode "csrf=$csrf" --data action=backup "$base/maintenance")" = 303
+for attempt in $(seq 1 60); do
+  job="$(curl -fsS -H "Authorization: Bearer $admin" "$base/api/maintenance" | python3 -c 'import json,sys; print(json.load(sys.stdin)["job"]["state"])')"
+  if [[ "$job" == succeeded ]]; then break; fi
+  if [[ "$job" == failed ]]; then exit 1; fi
+  sleep 1
+done
+test "$job" = succeeded
+curl -fsS -H "Authorization: Bearer $admin" "$base/api/maintenance" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert len(d["backups"])==1 and d["backup_bytes"]>0'
 docker stop "$name" >/dev/null
 docker rm "$name" >/dev/null
 start
@@ -97,6 +109,8 @@ curl -fsS -H "Authorization: Bearer $admin" "$base/api/events/1" | python3 -c 'i
 curl -fsS -u "admin:$admin" "$base/" | grep -F 'Synthetic CI movie' >/dev/null
 curl -fsS -H "Authorization: Bearer $admin" "$base/api/users" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["accounts"][0]["person_name"]=="CI-person"'
 curl -fsS -H "Authorization: Bearer $admin" "$base/api/events" | python3 -c 'import json,sys; assert json.load(sys.stdin)[0]["person_name"]=="CI-person"'
+curl -fsS -H "Authorization: Bearer $admin" "$base/api/maintenance" | python3 -c 'import json,sys; assert len(json.load(sys.stdin)["backups"])==1'
+
 
 settings="$(curl -fsS -u "admin:$admin" "$base/servers")"
 grep -F 'ci-remote' <<< "$settings" >/dev/null
@@ -111,5 +125,5 @@ size="$(docker image inspect "$image" --format '{{.Size}}')"
 stats="$(docker stats --no-stream --format '{{.MemUsage}} / {{.CPUPerc}}' "$name")"
 echo "$platform: image bytes=$size; runtime memory / CPU: $stats"
 if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
-  echo "- $platform: image bytes=$size; runtime memory / CPU: $stats; restart, settings and identity persistence, diagnostics and dedup verified" >> "$GITHUB_STEP_SUMMARY"
+  echo "- $platform: image bytes=$size; runtime memory / CPU: $stats; restart, settings, identity and backup persistence, history, diagnostics and dedup verified" >> "$GITHUB_STEP_SUMMARY"
 fi
