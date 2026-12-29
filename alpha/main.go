@@ -26,7 +26,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const version = "0.2.0-alpha.2"
+const version = "0.2.0-alpha.4"
 const maxPayload = 64 << 10
 const applicationID = 0x57574131
 
@@ -49,6 +49,7 @@ type RemoteStatus struct {
 	LastEvent time.Time `json:"last_event,omitempty"`
 	Received  int64     `json:"received"`
 	Rejected  int64     `json:"rejected"`
+	ConnectionHealth
 }
 type App struct {
 	db               *sql.DB
@@ -56,6 +57,8 @@ type App struct {
 	mu               sync.Mutex
 	remotes          map[string]RemoteStatus
 	lastProbe        time.Time
+	pushHealth       PushHealth
+	identityRevision uint64
 	inFlight         atomic.Int32
 	settingsMu       sync.Mutex
 	settingsRevision uint64
@@ -86,7 +89,7 @@ func openDB(path string) (*sql.DB, error) {
 	} else if !errors.Is(err, os.ErrExist) {
 		return nil, err
 	}
-	dsn := (&url.URL{Scheme: "file", Path: path, RawQuery: "_pragma=busy_timeout%285000%29&_pragma=synchronous%28FULL%29"}).String()
+	dsn := (&url.URL{Scheme: "file", Path: path, RawQuery: "_pragma=busy_timeout%285000%29&_pragma=synchronous%28FULL%29&_pragma=foreign_keys%281%29"}).String()
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -121,7 +124,7 @@ func openDB(path string) (*sql.DB, error) {
 		}
 	}
 	var schema int
-	if err = db.QueryRow("PRAGMA user_version").Scan(&schema); err != nil || (schema != 1 && schema != 2) {
+	if err = db.QueryRow("PRAGMA user_version").Scan(&schema); err != nil || (schema < 1 || schema > 3) {
 		return fail(errors.New("unsupported alpha database schema"))
 	}
 	if schema == 1 {
@@ -134,6 +137,11 @@ func openDB(path string) (*sql.DB, error) {
 			return fail(err)
 		}
 		if err = tx.Commit(); err != nil {
+			return fail(err)
+		}
+	}
+	if schema < 3 {
+		if err = migrateIdentities(db); err != nil {
 			return fail(err)
 		}
 	}
@@ -228,6 +236,7 @@ func (a *App) ingest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !tokenEqual(a.config.PushToken, bearer(r)) {
+		a.pushOutcome("invalid_token")
 		code(w, 401, "invalid_token")
 		return
 	}
@@ -242,6 +251,7 @@ func (a *App) ingest(w http.ResponseWriter, r *http.Request) {
 	if a.inFlight.Add(1) > 32 {
 		a.inFlight.Add(-1)
 		w.Header().Set("Retry-After", "1")
+		a.pushOutcome("ingest_busy")
 		code(w, 429, "ingest_busy")
 		return
 	}
@@ -252,8 +262,10 @@ func (a *App) ingest(w http.ResponseWriter, r *http.Request) {
 	if err := dec.Decode(&e); err != nil {
 		var big *http.MaxBytesError
 		if errors.As(err, &big) {
+			a.pushOutcome("payload_too_large")
 			code(w, 413, "payload_too_large")
 		} else {
+			a.pushOutcome("invalid_json")
 			code(w, 400, "invalid_json")
 		}
 		return
@@ -261,28 +273,37 @@ func (a *App) ingest(w http.ResponseWriter, r *http.Request) {
 	if err := dec.Decode(new(any)); err != io.EOF {
 		var big *http.MaxBytesError
 		if errors.As(err, &big) {
+			a.pushOutcome("payload_too_large")
 			code(w, 413, "payload_too_large")
 		} else {
+			a.pushOutcome("invalid_json")
 			code(w, 400, "invalid_json")
 		}
 		return
 	}
 	if key := r.Header.Get("Idempotency-Key"); key != "" && key != e.EventID {
+		a.pushOutcome("idempotency_key_mismatch")
 		code(w, 400, "idempotency_key_mismatch")
 		return
 	}
 	result, err := a.accept(r.Context(), e, "push")
 	switch {
 	case errors.Is(err, ErrInvalidEvent):
+		a.pushOutcome("invalid_event")
 		code(w, 400, "invalid_event")
 	case errors.Is(err, ErrEventConflict):
+		a.pushOutcome("event_conflict")
 		code(w, 409, "event_conflict")
 	case err != nil:
+		a.pushOutcome("storage_unavailable")
 		code(w, 503, "storage_unavailable")
 	default:
 		status := 202
 		if result.Duplicate {
 			status = 200
+			a.pushOutcome("duplicate")
+		} else {
+			a.pushOutcome("accepted")
 		}
 		jsonOut(w, status, result)
 	}
@@ -309,18 +330,20 @@ func (a *App) admin(next http.HandlerFunc, allowPost ...bool) http.HandlerFunc {
 }
 
 type Entry struct {
-	ID        int64  `json:"id"`
-	Server    string `json:"server_id"`
-	Title     string `json:"title"`
-	Type      string `json:"type"`
-	Occurred  string `json:"occurred_at"`
-	Transport string `json:"transport"`
-	EventID   string `json:"event_id"`
-	UserID    string `json:"user_id"`
+	ID         int64  `json:"id"`
+	Server     string `json:"server_id"`
+	Title      string `json:"title"`
+	Type       string `json:"type"`
+	Occurred   string `json:"occurred_at"`
+	Transport  string `json:"transport"`
+	EventID    string `json:"event_id"`
+	UserID     string `json:"user_id"`
+	PersonID   int64  `json:"person_id,omitempty"`
+	PersonName string `json:"person_name,omitempty"`
 }
 
 func (a *App) entries(ctx context.Context) ([]Entry, error) {
-	rows, err := a.db.QueryContext(ctx, `SELECT id,server_id,title,media_type,occurred_at,transport,event_id,user_id FROM events ORDER BY id DESC LIMIT 100`)
+	rows, err := a.db.QueryContext(ctx, `SELECT e.id,e.server_id,e.title,e.media_type,e.occurred_at,e.transport,e.event_id,e.user_id,coalesce(p.id,0),coalesce(p.name,'') FROM events e LEFT JOIN account_links l ON l.source=e.source AND l.server_id=e.server_id AND l.user_id=e.user_id LEFT JOIN people p ON p.id=l.person_id ORDER BY e.id DESC LIMIT 100`)
 	if err != nil {
 		return nil, err
 	}
@@ -328,7 +351,7 @@ func (a *App) entries(ctx context.Context) ([]Entry, error) {
 	out := []Entry{}
 	for rows.Next() {
 		var e Entry
-		if err = rows.Scan(&e.ID, &e.Server, &e.Title, &e.Type, &e.Occurred, &e.Transport, &e.EventID, &e.UserID); err != nil {
+		if err = rows.Scan(&e.ID, &e.Server, &e.Title, &e.Type, &e.Occurred, &e.Transport, &e.EventID, &e.UserID, &e.PersonID, &e.PersonName); err != nil {
 			return nil, err
 		}
 		out = append(out, e)
@@ -346,10 +369,10 @@ func (a *App) status(ctx context.Context) (map[string]any, error) {
 	for _, r := range a.config.Remotes {
 		rs = append(rs, a.remotes[r.Name])
 	}
-	return map[string]any{"version": version, "events": count, "push_enabled": a.config.PushToken != "", "last_probe": a.lastProbe, "remotes": rs}, nil
+	return map[string]any{"version": version, "events": count, "push_enabled": a.config.PushToken != "", "last_probe": a.lastProbe, "remotes": rs, "push": a.pushHealth}, nil
 }
 
-var page = template.Must(template.New("status").Parse(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>WatchWeaver Alpha</title><style>body{font:16px system-ui;background:#171722;color:#eee;margin:2rem}table{border-collapse:collapse;width:100%}td,th{padding:.5rem;text-align:left;border-bottom:1px solid #555}a{color:#c4b5fd}small{color:#bbb}main{max-width:1100px;margin:auto}section{overflow:auto}</style><main><h1>WatchWeaver <small>{{.Status.version}}</small></h1><p>{{.Status.events}} recorded events · Push enabled: {{.Status.push_enabled}}</p>{{range .Status.remotes}}<p>{{.Name}}: {{.State}} · {{.Received}} received · {{.Rejected}} rejected</p>{{end}}<p><a href="/servers">Servers</a> · <a href="/">Refresh</a> · <a href="/api/status">Status JSON</a></p><section><h2>Latest 100 events</h2><table><tr><th>Title</th><th>Type</th><th>Server ID</th><th>Occurred UTC</th><th>Transport</th></tr>{{range .Entries}}<tr><td><a href="/api/events/{{.ID}}">{{.Title}}</a></td><td>{{.Type}}</td><td>{{.Server}}</td><td>{{.Occurred}}</td><td>{{.Transport}}</td></tr>{{else}}<tr><td colspan="5">No events received.</td></tr>{{end}}</table></section></main></html>`))
+var page = template.Must(template.New("status").Parse(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>WatchWeaver Alpha</title><style>body{font:16px system-ui;background:#171722;color:#eee;margin:2rem}table{border-collapse:collapse;width:100%}td,th{padding:.5rem;text-align:left;border-bottom:1px solid #555}a{color:#c4b5fd}small{color:#bbb}main{max-width:1100px;margin:auto}section{overflow:auto}</style><main><h1>WatchWeaver <small>{{.Status.version}}</small></h1><p>{{.Status.events}} recorded events · Push enabled: {{.Status.push_enabled}}</p>{{range .Status.remotes}}<p>{{.Name}}: {{.State}} · {{.Received}} received · {{.Rejected}} rejected</p>{{end}}<p><a href="/servers">Servers</a> · <a href="/diagnostics">Diagnostics</a> · <a href="/users">Users</a> · <a href="/">Refresh</a> · <a href="/api/status">Status JSON</a></p><section><h2>Latest 100 events</h2><table><tr><th>Title</th><th>Type</th><th>Server ID</th><th>Occurred UTC</th><th>Transport</th><th>User</th></tr>{{range .Entries}}<tr><td><a href="/api/events/{{.ID}}">{{.Title}}</a></td><td>{{.Type}}</td><td>{{.Server}}</td><td>{{.Occurred}}</td><td>{{.Transport}}</td><td>{{if .PersonName}}{{.PersonName}}{{else}}{{.UserID}} (unmapped){{end}}</td></tr>{{else}}<tr><td colspan="6">No events received.</td></tr>{{end}}</table></section></main></html>`))
 
 func (a *App) handler() http.Handler {
 	m := http.NewServeMux()
@@ -363,6 +386,10 @@ func (a *App) handler() http.Handler {
 		w.WriteHeader(200)
 	})
 	m.HandleFunc("/servers", a.admin(a.serversPage, true))
+	m.HandleFunc("/diagnostics", a.admin(a.diagnosticsPage))
+	m.HandleFunc("/api/diagnostics", a.admin(a.diagnosticsJSON))
+	m.HandleFunc("/users", a.admin(a.usersPage, true))
+	m.HandleFunc("/api/users", a.admin(a.usersJSON))
 	m.HandleFunc("/api/status", a.admin(func(w http.ResponseWriter, r *http.Request) {
 		v, err := a.status(r.Context())
 		if err != nil {

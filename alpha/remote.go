@@ -51,7 +51,12 @@ func (a *App) runRemote(ctx context.Context, r RemoteConfig) {
 	backoff := time.Second
 	for ctx.Err() == nil {
 		started := time.Now()
-		a.updateRemote(r.Name, func(s *RemoteStatus) { s.State = "connecting" })
+		a.updateRemote(r.Name, func(s *RemoteStatus) {
+			s.State = "connecting"
+			s.Attempts++
+			s.LastAttempt = started.UTC()
+			s.NextRetry = time.Time{}
+		})
 		err := a.consume(ctx, client, r, 65*time.Second)
 		if ctx.Err() != nil {
 			return
@@ -60,11 +65,20 @@ func (a *App) runRemote(ctx context.Context, r RemoteConfig) {
 		if err != nil {
 			state = err.Error()
 		} // consume only returns fixed redacted codes
-		a.updateRemote(r.Name, func(s *RemoteStatus) { s.State = state })
 		if time.Since(started) > time.Minute {
 			backoff = time.Second
 		}
 		delay := backoff + time.Duration(rand.Int63n(int64(backoff/4)+1))
+		a.updateRemote(r.Name, func(s *RemoteStatus) {
+			s.State = state
+			s.LastError = state
+			s.LastErrorAt = time.Now().UTC()
+			s.Failures++
+			if !s.LastConnected.IsZero() {
+				s.PotentialGap = true
+			}
+			s.NextRetry = time.Now().UTC().Add(delay)
+		})
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
@@ -116,6 +130,9 @@ func (a *App) consume(parent context.Context, client *http.Client, r RemoteConfi
 	hello := false
 	err = parseSSE(res.Body, func(name string, data []byte) error {
 		if name == "hello" {
+			if hello {
+				return errors.New("duplicate_hello")
+			}
 			var v struct {
 				ProtocolVersion int `json:"protocol_version"`
 			}
@@ -124,7 +141,14 @@ func (a *App) consume(parent context.Context, client *http.Client, r RemoteConfi
 			}
 			hello = true
 			watchdog.Reset(stale)
-			a.updateRemote(r.Name, func(s *RemoteStatus) { s.State = "connected" })
+			a.updateRemote(r.Name, func(s *RemoteStatus) {
+				s.State = "connected"
+				if s.Failures > 0 {
+					s.Recoveries++
+				}
+				s.LastConnected = time.Now().UTC()
+				s.LastActivity = s.LastConnected
+			})
 			return nil
 		}
 		if !hello {
@@ -132,6 +156,7 @@ func (a *App) consume(parent context.Context, client *http.Client, r RemoteConfi
 		}
 		if name == "ping" {
 			watchdog.Reset(stale)
+			a.updateRemote(r.Name, func(s *RemoteStatus) { s.LastActivity = time.Now().UTC() })
 			return nil
 		}
 		if name != "watchweaver.event" {
@@ -139,19 +164,40 @@ func (a *App) consume(parent context.Context, client *http.Client, r RemoteConfi
 		}
 		watchdog.Reset(stale)
 		var e Event
-		if json.Unmarshal(data, &e) != nil || trim(e.Server.ID) != r.ServerID || !selected(r.UserIDs, e.User.ID) {
-			a.updateRemote(r.Name, func(s *RemoteStatus) { s.Rejected++ })
+		a.updateRemote(r.Name, func(s *RemoteStatus) { s.LastActivity = time.Now().UTC() })
+		if json.Unmarshal(data, &e) != nil {
+			a.remoteReject(r.Name, "invalid_json")
 			return nil
 		}
-		_, err := a.accept(ctx, e, "sse")
-		if errors.Is(err, ErrInvalidEvent) || errors.Is(err, ErrEventConflict) {
-			a.updateRemote(r.Name, func(s *RemoteStatus) { s.Rejected++ })
+		if trim(e.Server.ID) != r.ServerID {
+			a.remoteReject(r.Name, "server_id_mismatch")
+			return nil
+		}
+		if !selected(r.UserIDs, e.User.ID) {
+			a.updateRemote(r.Name, func(s *RemoteStatus) { s.Filtered++ })
+			return nil
+		}
+		result, err := a.accept(ctx, e, "sse")
+		if errors.Is(err, ErrInvalidEvent) {
+			a.remoteReject(r.Name, "invalid_event")
+			return nil
+		}
+		if errors.Is(err, ErrEventConflict) {
+			a.remoteReject(r.Name, "event_conflict")
 			return nil
 		}
 		if err != nil {
 			return errors.New("storage_unavailable")
 		}
-		a.updateRemote(r.Name, func(s *RemoteStatus) { s.Received++; s.LastEvent = time.Now().UTC() })
+		a.updateRemote(r.Name, func(s *RemoteStatus) {
+			s.Received++
+			s.LastEvent = time.Now().UTC()
+			if result.Duplicate {
+				s.Duplicates++
+			} else {
+				s.Accepted++
+			}
+		})
 		return nil
 	})
 	if ctx.Err() != nil {

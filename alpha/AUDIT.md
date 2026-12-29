@@ -20,3 +20,9 @@ Scope: isolated Go receiver, SQLite transactions, outbound plugin SSE, configura
 - API keys and viewing records are plaintext at rest. Protect the data volume, backups and startup config. Separate TLS/VPN transport is required on untrusted networks. Admin is a privileged operator permitted to reach private LAN addresses; no arbitrary untrusted user-controlled remote URLs.
 - SQLite disk exhaustion, unexpected termination, or operator deletion cannot be made impossible by this application. No online backup/retention tooling or multi-instance support in this slice.
 - Verification here uses synthetic fixtures and disposable databases; actual plugin traffic from multiple real Jellyfin servers, target-host idle resource usage and a restore drill remain acceptance tasks.
+
+## Alpha.3–4 follow-up
+
+- Bounded in-memory counters and redacted error codes separate new/replayed/filtered/rejected SSE events, retry attempts, reconnects and push outcomes. Durable server totals derive from committed rows. No telemetry writes or unbounded logs. The replay gap indicator warns after a disconnect; exact missed event counts are not possible with the current plugin.
+- Schema 3 introduces explicit local profiles and unique source/server/user account links. Foreign keys are enabled for every connection; identity edits are authenticated, CSRF-protected, revision-checked and transactional. No automatic username merge, no changes to event fingerprints, no deletion of linked profiles. Existing events are discovered through an index rather than backfilled into a second event table.
+- Identity mappings change the current display of historical events; raw event JSON remains immutable. This is not a per-user authorization boundary. A compromised shared push token can still spoof server/user IDs; treat observed accounts as untrusted until explicitly verified.

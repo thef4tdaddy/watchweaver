@@ -80,6 +80,7 @@ func (a *App) startSettings(ctx context.Context, seed []RemoteConfig) error {
 	}
 	a.settingsCSRF = hex.EncodeToString(secret[:])
 	a.settingsRevision = 1
+	a.identityRevision = 1
 	a.reconcileRemotes(rs)
 	return nil
 }

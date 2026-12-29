@@ -80,6 +80,14 @@ test "$(curl -sS -o /dev/null -w '%{http_code}' -u "admin:$admin" \
   --data-urlencode "csrf=$csrf" --data revision=1 --data action=save \
   --data name=ci-remote --data-urlencode url=http://127.0.0.1:1 \
   --data api_key=ci-remote-secret --data server_id=ci-server --data allow_http=1 "$base/servers")" = 303
+# Create an explicit local identity and link the synthetic observed account.
+test "$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $push" "$base/api/users")" = 401
+curl -fsS -H "Authorization: Bearer $admin" "$base/api/diagnostics" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["push"]["accepted"]==1 and d["push"]["duplicates"]==1 and d["stored_by_server"][0]["events"]==1'
+test "$(curl -sS -o /dev/null -w '%{http_code}' -u "admin:$admin" \
+  --data-urlencode "csrf=$csrf" --data revision=1 --data action=create --data name=CI-person "$base/users")" = 303
+test "$(curl -sS -o /dev/null -w '%{http_code}' -u "admin:$admin" \
+  --data-urlencode "csrf=$csrf" --data revision=2 --data action=link --data person_id=1 \
+  --data source=jellyfin --data server_id=ci-server --data user_id=ci-user "$base/users")" = 303
 docker stop "$name" >/dev/null
 docker rm "$name" >/dev/null
 start
@@ -87,6 +95,9 @@ test "$(post "$push")" = 200
 curl -fsS -H "Authorization: Bearer $admin" "$base/api/status" | python3 -c 'import json,sys; s=json.load(sys.stdin); assert s["events"]==1; assert s["version"]==open("alpha/VERSION").read().strip()'
 curl -fsS -H "Authorization: Bearer $admin" "$base/api/events/1" | python3 -c 'import json,sys; assert json.load(sys.stdin)["event_id"]=="ci-event"'
 curl -fsS -u "admin:$admin" "$base/" | grep -F 'Synthetic CI movie' >/dev/null
+curl -fsS -H "Authorization: Bearer $admin" "$base/api/users" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["accounts"][0]["person_name"]=="CI-person"'
+curl -fsS -H "Authorization: Bearer $admin" "$base/api/events" | python3 -c 'import json,sys; assert json.load(sys.stdin)[0]["person_name"]=="CI-person"'
+
 settings="$(curl -fsS -u "admin:$admin" "$base/servers")"
 grep -F 'ci-remote' <<< "$settings" >/dev/null
 if grep -F 'ci-remote-secret' <<< "$settings"; then echo "Remote key leaked" >&2; exit 1; fi
@@ -100,5 +111,5 @@ size="$(docker image inspect "$image" --format '{{.Size}}')"
 stats="$(docker stats --no-stream --format '{{.MemUsage}} / {{.CPUPerc}}' "$name")"
 echo "$platform: image bytes=$size; runtime memory / CPU: $stats"
 if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
-  echo "- $platform: image bytes=$size; runtime memory / CPU: $stats; restart, settings persistence and dedup verified" >> "$GITHUB_STEP_SUMMARY"
+  echo "- $platform: image bytes=$size; runtime memory / CPU: $stats; restart, settings and identity persistence, diagnostics and dedup verified" >> "$GITHUB_STEP_SUMMARY"
 fi
