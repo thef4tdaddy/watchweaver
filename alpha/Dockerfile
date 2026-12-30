@@ -8,7 +8,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -trimpat
 
 FROM alpine:3.22
 ARG REVISION=unknown
-LABEL org.opencontainers.image.version="0.2.0-alpha.6" \
+LABEL org.opencontainers.image.version="0.2.0-alpha.7" \
       org.opencontainers.image.revision="$REVISION" \
       org.opencontainers.image.source="https://github.com/thef4tdaddy/watchweaver"
 RUN apk upgrade --no-cache && apk add --no-cache ca-certificates tzdata && addgroup -S -g 10001 ww && adduser -S -D -H -u 10001 -G ww ww && mkdir /data && chown ww:ww /data

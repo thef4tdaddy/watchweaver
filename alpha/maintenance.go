@@ -233,7 +233,7 @@ func readAlpha(ctx context.Context, path string) (*sql.DB, error) {
 	if err = db.QueryRowContext(ctx, "PRAGMA application_id").Scan(&id); err == nil {
 		err = db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&schema)
 	}
-	if err != nil || id != applicationID || schema != 3 {
+	if err != nil || id != applicationID || (schema != 3 && schema != 4) {
 		db.Close()
 		return nil, errors.New("not a supported alpha database")
 	}
