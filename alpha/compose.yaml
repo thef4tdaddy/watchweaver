@@ -4,7 +4,7 @@ services:
     build:
       context: ..
       dockerfile: alpha/Dockerfile
-    image: watchweaver-alpha:0.2.0-alpha.6-local
+    image: watchweaver-alpha:0.2.0-alpha.7-local
     restart: unless-stopped
     read_only: true
     cap_drop: [ALL]

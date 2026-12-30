@@ -126,7 +126,7 @@ func TestServerSettingsPersistenceAndMigration(t *testing.T) {
 	}
 	a := &App{db: db, config: Config{AdminToken: admin}, remotes: map[string]RemoteStatus{}}
 	// Simulate a genuine alpha.1 schema containing one accepted event.
-	if _, err = db.Exec("DROP TABLE account_links; DROP TABLE people; DROP INDEX events_account; DROP TABLE remote_settings; PRAGMA user_version=1"); err != nil {
+	if _, err = db.Exec("DROP TABLE integrations; DROP TABLE account_links; DROP TABLE people; DROP INDEX events_account; DROP TABLE remote_settings; PRAGMA user_version=1"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = a.accept(context.Background(), fixture("before"), "push"); err != nil {

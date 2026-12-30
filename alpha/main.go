@@ -26,7 +26,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const version = "0.2.0-alpha.6"
+const version = "0.2.0-alpha.7"
 const maxPayload = 64 << 10
 const applicationID = 0x57574131
 
@@ -67,6 +67,7 @@ type App struct {
 	workerContext    context.Context
 	remoteRunner     func(context.Context, RemoteConfig)
 	maintenance      *Maintenance
+	integrationProbe atomic.Bool
 }
 
 func openDB(path string) (*sql.DB, error) {
@@ -125,7 +126,7 @@ func openDB(path string) (*sql.DB, error) {
 		}
 	}
 	var schema int
-	if err = db.QueryRow("PRAGMA user_version").Scan(&schema); err != nil || (schema < 1 || schema > 3) {
+	if err = db.QueryRow("PRAGMA user_version").Scan(&schema); err != nil || (schema < 1 || schema > 4) {
 		return fail(errors.New("unsupported alpha database schema"))
 	}
 	if schema == 1 {
@@ -143,6 +144,11 @@ func openDB(path string) (*sql.DB, error) {
 	}
 	if schema < 3 {
 		if err = migrateIdentities(db); err != nil {
+			return fail(err)
+		}
+	}
+	if schema < 4 {
+		if err = migrateIntegrations(db); err != nil {
 			return fail(err)
 		}
 	}
@@ -377,7 +383,7 @@ func (a *App) status(ctx context.Context) (map[string]any, error) {
 	return map[string]any{"version": version, "events": count, "push_enabled": a.config.PushToken != "", "last_probe": a.lastProbe, "remotes": rs, "push": a.pushHealth}, nil
 }
 
-var page = template.Must(template.New("status").Parse(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>WatchWeaver Alpha</title><style>body{font:16px system-ui;background:#171722;color:#eee;margin:2rem}table{border-collapse:collapse;width:100%}td,th{padding:.5rem;text-align:left;border-bottom:1px solid #555}a{color:#c4b5fd}small{color:#bbb}main{max-width:1100px;margin:auto}section{overflow:auto}</style><main><h1>WatchWeaver <small>{{.Status.version}}</small></h1><p>{{.Status.events}} recorded events · Push enabled: {{.Status.push_enabled}}</p>{{range .Status.remotes}}<p>{{.Name}}: {{.State}} · {{.Received}} received · {{.Rejected}} rejected</p>{{end}}<p><a href="/servers">Servers</a> · <a href="/diagnostics">Diagnostics</a> · <a href="/users">Users</a> · <a href="/history">History</a> · <a href="/maintenance">Maintenance</a> · <a href="/">Refresh</a> · <a href="/api/status">Status JSON</a></p><section><h2>Latest 10 events</h2><table><tr><th>Title</th><th>Type</th><th>Server ID</th><th>Occurred UTC</th><th>Transport</th><th>User</th></tr>{{range .Entries}}<tr><td><a href="/api/events/{{.ID}}">{{.Title}}</a></td><td>{{.Type}}</td><td>{{.Server}}</td><td>{{.Occurred}}</td><td>{{.Transport}}</td><td>{{if .PersonName}}{{.PersonName}}{{else}}{{.UserID}} (unmapped){{end}}</td></tr>{{else}}<tr><td colspan="6">No events received.</td></tr>{{end}}</table></section></main></html>`))
+var page = template.Must(template.New("status").Parse(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>WatchWeaver Alpha</title><style>body{font:16px system-ui;background:#171722;color:#eee;margin:2rem}table{border-collapse:collapse;width:100%}td,th{padding:.5rem;text-align:left;border-bottom:1px solid #555}a{color:#c4b5fd}small{color:#bbb}main{max-width:1100px;margin:auto}section{overflow:auto}</style><main><h1>WatchWeaver <small>{{.Status.version}}</small></h1><p>{{.Status.events}} recorded events · Push enabled: {{.Status.push_enabled}}</p>{{range .Status.remotes}}<p>{{.Name}}: {{.State}} · {{.Received}} received · {{.Rejected}} rejected</p>{{end}}<p><a href="/servers">Servers</a> · <a href="/integrations">Integrations</a> · <a href="/diagnostics">Diagnostics</a> · <a href="/users">Users</a> · <a href="/history">History</a> · <a href="/maintenance">Maintenance</a> · <a href="/">Refresh</a> · <a href="/api/status">Status JSON</a></p><section><h2>Latest 10 events</h2><table><tr><th>Title</th><th>Type</th><th>Server ID</th><th>Occurred UTC</th><th>Transport</th><th>User</th></tr>{{range .Entries}}<tr><td><a href="/api/events/{{.ID}}">{{.Title}}</a></td><td>{{.Type}}</td><td>{{.Server}}</td><td>{{.Occurred}}</td><td>{{.Transport}}</td><td>{{if .PersonName}}{{.PersonName}}{{else}}{{.UserID}} (unmapped){{end}}</td></tr>{{else}}<tr><td colspan="6">No events received.</td></tr>{{end}}</table></section></main></html>`))
 
 func (a *App) handler() http.Handler {
 	m := http.NewServeMux()
@@ -393,6 +399,7 @@ func (a *App) handler() http.Handler {
 		w.WriteHeader(200)
 	})
 	m.HandleFunc("/servers", a.admin(a.serversPage, true))
+	m.HandleFunc("/integrations", a.admin(a.integrationsPage, true))
 	m.HandleFunc("/diagnostics", a.admin(a.diagnosticsPage))
 	m.HandleFunc("/api/diagnostics", a.admin(a.diagnosticsJSON))
 	m.HandleFunc("/users", a.admin(a.usersPage, true))

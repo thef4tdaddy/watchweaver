@@ -124,7 +124,7 @@ func TestIdentityMigrationAndRestart(t *testing.T) {
 	}
 	ctx := context.Background()
 	a := &App{db: db}
-	if _, err = db.Exec("DROP TABLE account_links; DROP TABLE people; DROP INDEX events_account; PRAGMA user_version=2"); err != nil {
+	if _, err = db.Exec("DROP TABLE integrations; DROP TABLE account_links; DROP TABLE people; DROP INDEX events_account; PRAGMA user_version=2"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = a.accept(ctx, fixture("before"), "push"); err != nil {
